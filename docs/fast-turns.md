@@ -51,6 +51,10 @@ them and completed **all** orders may finish that one turn by reading a fresh
 snapshot and passing its non-null `review_token` as `reviewed_risk` with
 `max_turns=1`. Do not automate this confirmation. It is bound to the current
 state, cannot authorize queued actions and never overrides an in-game blocker.
+A non-blocking military notification (barbarians spotted, a city under attack,
+or a declaration of war) also requires review, even if its source has moved
+away. The server leaves these notifications in place. A promotion, a
+production choice, or any other unresolved decision precludes confirmation.
 The scheduler only closes an informational natural-disaster report during
 settlement via its visible, enabled Close action. It suspends observation while
 the cinematic can temporarily reveal tiles.
