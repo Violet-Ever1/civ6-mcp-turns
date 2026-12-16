@@ -522,6 +522,56 @@ def test_review_is_tied_to_one_finished_turn_and_cannot_clear_blockers(sim):
     assert game.ends == 1
 
 
+@pytest.mark.parametrize("also_hostile", [False, True])
+def test_review_of_visible_sighting_never_dismisses_or_auto_advances(sim, also_hostile):
+    game, api = sim
+    game.s.records["unit"][0]["ready"] = False
+    notice = {
+        "type": "NOTIFICATION_BARBARIANS_SIGHTED",
+        "blocking": "",
+        "turn": 10,
+        "message": "sighting",
+    }
+    game.s.records["notice"].append(notice)
+    if also_hostile:
+        game.s.records["diplo"][0]["war"] = True
+    snap = run(api.call("get_turn_snapshot"))
+    assert snap["needs_replan"] and snap["review_token"]
+    assert advance(api, snap)["advanced"] == 0 and not game.ends
+    result = run(
+        api.call(
+            "advance_until_event",
+            snapshot_id=snap["snapshot_id"],
+            request_id="read-sighting",
+            max_turns=1,
+            reviewed_risk=snap["review_token"],
+        )
+    )
+    assert result["advanced"] == 1 and game.ends == 1
+    assert game.s.records["notice"] == [notice] and not game.commands
+
+
+@pytest.mark.parametrize(
+    "reason,blocker",
+    [
+        ("NOTIFICATION_BARBARIANS_SIGHTED", "ENDTURN_BLOCKING_PRODUCTION"),
+        ("NOTIFICATION_BARBARIANS_SIGHTED_OTHER", ""),
+        ("NOTIFICATION_UNIT_PROMOTION_AVAILABLE", ""),
+        ("NOTIFICATION_CHOOSE_PANTHEON", ""),
+    ],
+)
+def test_review_forbids_unfinished_or_unrecognized_decisions(sim, reason, blocker):
+    game, api = sim
+    game.s.records["unit"][0]["ready"] = False
+    game.s.records["diplo"][0]["war"] = True
+    game.s.records["notice"].append(
+        {"type": reason, "blocking": blocker, "turn": 10, "message": "alert"}
+    )
+    snap = run(api.call("get_turn_snapshot"))
+    assert not snap["review_token"] and not engine.reviewable(api.state)
+    assert snap["needs_replan"] and not game.ends
+
+
 def test_cold_reader_reload_recovers_without_sending_orders():
     from civ_mcp.turns.state import read_state
 
