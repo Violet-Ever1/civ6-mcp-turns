@@ -26,13 +26,30 @@ class Unconfirmed(Exception):
     """Some requests may already have taken effect. Do not replay them."""
 
 
+_MILITARY_NOTICES = frozenset(
+    {
+        "NOTIFICATION_BARBARIANS_SIGHTED",
+        "NOTIFICATION_CITY_UNDER_ATTACK",
+        "NOTIFICATION_DECLARATION_OF_WAR",
+        "NOTIFICATION_WAR_DECLARED",
+    }
+)
+
+
 def reviewable(s: State) -> str | None:
     """Authorize exactly one deliberate manual end after a player reviewed risk."""
-    if s.events and all(
-        e["type"] in {"war", "hostile_units", "barbarian_camp"} for e in s.events
-    ):
-        return digest(["review", s.snapshot_id, s.events])
-    return None
+    if not s.events or s.blockers:
+        return None
+    for event in s.events:
+        if event["type"] in {"war", "hostile_units", "barbarian_camp"}:
+            continue
+        # The UI may retain a non-blocking military alert for a second turn
+        # after the observed threat is gone. Never dismiss it or match by
+        # substring. The complete current state still binds the one-turn token.
+        if event["type"] == "notification" and event.get("reason") in _MILITARY_NOTICES:
+            continue
+        return None
+    return digest(["review", s.snapshot_id, s.events])
 
 
 class Turns:
