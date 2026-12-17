@@ -517,16 +517,24 @@ async def get_turn_snapshot(
 
 
 @mcp.tool()
-async def execute_turn_plan(ctx: Context, snapshot_id: Key, plan: Plan) -> dict:
+async def execute_turn_plan(
+    ctx: Context, snapshot_id: Key, plan: Plan, decision_snapshot: bool = False
+) -> dict:
     """Submit a unique plan_id, immediate commands with depends_on, FIFO tasks and memory updates.
 
     Use full IDs, not idx. Tasks start when the actor needs orders. Queued moves use visible
     waypoints. Use a scheduled skip with repeat_until to hold position. Null deletes a memory key.
     After a disconnect inspect pending, reconcile, then acknowledge its request_id in a NEW plan.
+    Use guard_x/guard_y together for a stationary skip. With decision_snapshot=true a fresh
+    successful plan can include the verified summary. Refresh after a replay or missing summary.
     No command automatically ends the turn. A failed plan may have a verified prefix.
     """
     return await _turn_call(
-        ctx, "execute_turn_plan", snapshot_id=snapshot_id, plan=plan
+        ctx,
+        "execute_turn_plan",
+        snapshot_id=snapshot_id,
+        plan=plan,
+        decision_snapshot=decision_snapshot,
     )
 
 
