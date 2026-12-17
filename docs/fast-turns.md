@@ -36,28 +36,41 @@ game settings, launch the game, prune saves, select diplomatic answers or force 
    `advance_until_event` with the **returned** `snapshot_id`, a fresh `request_id`,
    and `max_turns` (1–20, default 5). The settlement timeout is 1–120 seconds per turn
    (default 45). Set the MCP client's timeout high enough for the whole batch.
-   Add `decision_snapshot=true` to include a complete summary on an event,
-   including the visible repair sites, outstanding tasks and decision context.
-   Treat it as current only on a successful, non-replayed request. A return
-   value without an event does not include a snapshot.
+   Add `decision_snapshot=true` to request a verified summary on an event or
+   at the turn limit. It includes visible repairs, outstanding tasks and decision
+   context. This option also works on successful `execute_turn_plan` requests.
+   Use it only on a successful, non-replayed request with matching snapshot ID,
+   state hash and turn. Otherwise read the current state.
+   `advanced` counts stable transitions. A diplomatic interruption can display
+   the next turn before it has been confirmed. Inspect the event and the
+   [recovery steps](PACING.md#interrupted-settlements) before any more orders.
 4. On `stop="limit"` with no new events, pass the returned handle into the next batch
    locally. When `needs_replan` is true, check the events before choosing another action.
    Get a fresh snapshot after manual UI actions. Some events require a player decision
    in the game. An unattended batch cannot resolve a governor choice or a war on its own.
 5. Call `get_turn_metrics` with an optional `limit` of 1–500 for recent server traces.
 
-Known military risks pause every unattended batch. A planner that has evaluated
-them and completed **all** orders may finish that one turn by reading a fresh
-snapshot and passing its non-null `review_token` as `reviewed_risk` with
-`max_turns=1`. Do not automate this confirmation. It is bound to the current
-state, cannot authorize queued actions and never overrides an in-game blocker.
+Military threats and `city_at_risk` pause every unattended batch. Review the
+affected city for damage, pillaged districts, a food deficit or a projected
+loyalty drop below 30 within five turns. Even minor damage requires review.
+Finish **all** current orders and check a fresh snapshot. Once the game permits
+ending the turn, a player who has assessed all remaining risks may pass that
+snapshot's non-null `review_token` as `reviewed_risk` with `max_turns=1`.
+Do not automate this confirmation. It cannot run queued orders or override
+an in-game blocker, a pending request, a decision or an unknown event.
+Changed damage invalidates the token even if the event name is unchanged.
+Persistent risks require a fresh decision on each turn.
+
 A non-blocking military notification (barbarians spotted, a city under attack,
 or a declaration of war) also requires review, even if its source has moved
 away. The server leaves these notifications in place. A promotion, a
 production choice, or any other unresolved decision precludes confirmation.
-The scheduler only closes an informational natural-disaster report during
-settlement via its visible, enabled Close action. It suspends observation while
-the cinematic can temporarily reveal tiles.
+During settlement, the scheduler can close four kinds of informational screens
+through the game's visible, enabled Close action. These cover natural disasters,
+completed wonders, natural wonder discoveries and completed projects. It waits
+on ambiguous screens and suspends map observation during cinematics. An
+unknown or repeated screen can time out. A fresh snapshot and explicit
+reconciliation are required before sending another order.
 
 Example plan for a builder moving to a visible damaged pasture and a separate archer
 holding position for one turn:
@@ -254,3 +267,16 @@ To separate input and transport effects, collect the four combinations of
 `wire`/`fast` with `raw`/`compact` in balanced order using the same scenario.
 Run `python scripts/summarize_turns.py --crossed first.jsonl second.jsonl` to
 check prompt fingerprints, model choice, equal sample counts and game outcomes.
+
+
+### Partial travel
+
+For queued movement the server selects a legal reachable stop on the visible
+game path, then validates the actual route to that stop. It will not
+silently send a different destination for a direct command. A verified
+waypoint short of the goal that leaves the unit ready with movement left
+returns `movement_review` and retains the task. The event includes the task,
+unit, position, goal and remaining movement. It never authorizes a skipped
+unit order. Inspect the new board before continuing. No reachable progress
+on a queued route is distinguished from a direct order outside this turn's
+range. Fog, a blocked destination and an unverified result still stop play.

@@ -19,7 +19,7 @@ llama-server --model MODEL_FILE --host 127.0.0.1 --port 18087 --alias civ-monito
 python scripts/monitor_turns.py --input ../private/turns.jsonl --output ../private/review.jsonl --follow --idle-exit 180 --port 18087
 ```
 
-仅允许本机回环连接，禁用代理和重定向。监测器向 `/v1/chat/completions` 请求一个固定枚举分类，使用 llama.cpp 的 grammar 参数约束单个标签，并拒绝非白名单回答及工具调用。模型看不到日志正文、存档、游戏坐标、战略记忆、路径、标识符或异常原文。
+仅允许本机回环连接，禁用代理、连接复用和重定向。监测器与[逐回合预测器](FORECAST.md)每次请求后关闭连接，减少长时间空闲后复用已失效连接的风险。HTTP 故障记录为 `unavailable` 和 `error_type`，超时单独记录为 `timeout`，不会把服务端异常正文写入日志。监测器向 `/v1/chat/completions` 请求一个固定枚举分类，使用 llama.cpp 的 grammar 参数约束单个标签，并拒绝非白名单回答及工具调用。模型看不到日志正文、存档、游戏坐标、战略记忆、路径、标识符或异常原文。
 
 - 默认从头读取。`--tail` 配合 `--follow` 从已有文件末尾跟踪。默认每 150 毫秒检查一次，支持轮转、截断和分段写入。单行上限 4 MiB，每批至多 500 个样本。
 - 去掉 `--follow` 可以回放已有记录，处理完即退出。回放可等待模型队列空位。实时模式队列满时会跳过该次模型复核，保留每条规则检测。默认队列长度为 8，可用 `--queue` 调整。
