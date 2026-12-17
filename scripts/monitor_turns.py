@@ -385,6 +385,7 @@ def _request(r: dict) -> dict:
     return {
         "model": "civ-monitor",
         "temperature": 0,
+        "cache_prompt": True,
         "seed": 7,
         "max_tokens": 6,
         "messages": messages,
@@ -423,8 +424,8 @@ async def review(client: httpx.AsyncClient, port: int, r: dict, timeout: float) 
         }
     except (TimeoutError, httpx.TimeoutException):
         result = {"status": "timeout"}
-    except httpx.HTTPError:
-        result = {"status": "unavailable"}
+    except httpx.HTTPError as exc:
+        result = {"status": "unavailable", "error_type": type(exc).__name__}
     except (
         ValueError,
         IndexError,
@@ -510,6 +511,17 @@ async def lines(
             await asyncio.sleep(poll)
 
 
+def local_client(timeout):
+    """Close each loopback connection. Games often idle longer than HTTP keepalive."""
+    return httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=False,
+        timeout=timeout,
+        headers={"Connection": "close"},
+        limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
+    )
+
+
 async def monitor(args) -> dict:
     if any(str(p).startswith(("\\\\", "//")) for p in (args.input, args.output)):
         raise ValueError("use local trace files")
@@ -544,9 +556,7 @@ async def monitor(args) -> dict:
         async def worker():
             failures = 0
             retry_at = 0
-            async with httpx.AsyncClient(
-                trust_env=False, follow_redirects=False, timeout=args.timeout
-            ) as client:
+            async with local_client(args.timeout) as client:
                 while True:
                     item = await queue.get()
                     if item is None:
