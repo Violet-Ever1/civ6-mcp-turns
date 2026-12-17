@@ -25,6 +25,9 @@ class Timing:
     settled: int = 0
     settlement_attempts: int = 0
     reports: int = 0
+    wonders: int = 0
+    natural_wonders: int = 0
+    projects: int = 0
     bytes_in: int = 0
     bytes_out: int = 0
 
@@ -41,6 +44,9 @@ class Timing:
             else None,
             "settlement_attempts": self.settlement_attempts,
             "disaster_reports": self.reports,
+            "wonder_reports": self.wonders,
+            "natural_wonder_reports": self.natural_wonders,
+            "project_reports": self.projects,
             "settled_turns": self.settled,
             "bytes_sent": self.bytes_out,
             "bytes_received": self.bytes_in,
@@ -75,22 +81,28 @@ class Channel:
         self.conn = conn
         self.timing = timing
 
-    def target(self, report: bool = False) -> int:
-        if report:
-            found = [
-                i
-                for i, name in self.conn.lua_states.items()
-                if name == "NaturalDisasterPopup"
-            ]
+    def target(self, report: bool | str = False) -> int:
+        if report is not False:
+            if report is True:
+                expected = "NaturalDisasterPopup"
+            elif report == "wonder":
+                expected = "WonderBuiltPopup"
+            elif report == "natural":
+                expected = "NaturalWonderPopup"
+            elif report == "project":
+                expected = "ProjectBuiltPopup"
+            else:
+                raise ValueError("unknown information screen")
+            found = [i for i, name in self.conn.lua_states.items() if name == expected]
             if len(found) != 1:
-                raise ConnectionError("Disaster report UI is unavailable")
+                raise ConnectionError(f"{expected} UI is unavailable")
             return found[0]
         if self.conn.ingame_index is None:
             raise ConnectionError("InGame is unavailable")
         return self.conn.ingame_index
 
     async def request(
-        self, body: str, timeout: float = 6.0, *, report: bool = False
+        self, body: str, timeout: float = 6.0, *, report: bool | str = False
     ) -> list[str]:
         conn = self.conn
         if conn.ingame_index is None or not conn._reader or not conn._writer:

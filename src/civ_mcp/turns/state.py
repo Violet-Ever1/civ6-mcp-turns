@@ -17,6 +17,7 @@ _LAYOUT = {
     "game": "session civ leader seed player# turn# width# height# wrap_x? multiplayer? active? outcome score#",
     "economy": "gold~ gold_per_turn~ science~ culture~ faith~ favor~ governor_titles# envoys# trade_capacity#",
     "city": "id# name x# y# population# food~ production~ gold~ science~ culture~ faith~ housing~ amenities~ growth_turns# food_surplus~ loyalty~ loyalty_delta~ building turns# queue# damage# pillaged trade_routes#",
+    "defense": "id# max_hp# wall_max_hp# wall_damage# defense#",
     "unit": "id# type x# y# moves~ max_moves~ hp# max_hp# charges# combat# ranged# range# formation ready? activity",
     "resource": "type class amount~ cap~ income~ demand~",
     "research": "tech tech_turns# civic civic_turns#",
@@ -305,6 +306,23 @@ def parse(lines: list[str], nonce: str, previous: State | None = None) -> State:
     for key in ("city", "unit", "diplo"):
         if len({item["id"] for item in values[key]}) != len(values[key]):
             raise ValueError("Duplicate entity")
+    # Join public city-center counters by ID. Older adapters omit the whole
+    # panel, which is distinct from observing a city without a wall.
+    defenses = values.pop("defense")
+    if defenses:
+        cities = {c["id"]: c for c in values["city"]}
+        if len(defenses) != len(cities) or {d["id"] for d in defenses} != set(cities):
+            raise ValueError("Incomplete city defenses")
+        for d in defenses:
+            city = cities[d["id"]]
+            if (
+                not 0 <= city["damage"] <= d["max_hp"]
+                or d["max_hp"] <= 0
+                or not 0 <= d["wall_damage"] <= d["wall_max_hp"]
+                or d["defense"] < 0
+            ):
+                raise ValueError("Invalid city defenses")
+            city.update(d)
     for item in values["contact"]:
         tile = tiles.get(item["y"] * g["width"] + item["x"])
         if not tile or tile["x"] != item["x"]:

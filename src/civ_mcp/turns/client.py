@@ -18,6 +18,47 @@ from .state import pack_panels
 T = TypeVar("T")
 
 
+def dialog_retry_delay(result: dict, misses: int) -> float | None:
+    """Bound read-only polling when a known session has no visible choices.
+
+    `misses` includes this observation. None means stop and inspect the UI.
+    A caller must also enforce a wall-clock deadline, validate the live session
+    on every probe and discard any prior confirmation after a missed read.
+    """
+    if (
+        type(result) is not dict
+        or type(misses) is not int
+        or not 1 <= misses <= 64
+        or result.get("read") is not True
+        or result.get("sent") is not False
+        or result.get("replayed")
+        or result.get("pending")
+        or result.get("events")
+    ):
+        return None
+    rows = result.get("rows")
+    if rows == ["dialog|none"]:
+        if result.get("ok") is not True or result.get("error"):
+            return None
+    elif (
+        rows
+        not in (
+            ["reject|diplomacy|conversation_not_visible"],
+            ["reject|queued_dialog|conversation_not_visible"],
+            ["reject|diplomacy|no_known_session"],
+            ["reject|queued_dialog|no_known_session"],
+        )
+        or result.get("ok") is not False
+        or result.get("error") != rows[0]
+    ):
+        return None
+    # Keep the first ~12 seconds responsive even when replies are instant.
+    # Only a long run of identical empty probes warrants a slower cadence.
+    if misses > 55:
+        return 0.34 if misses == 56 else 0.50
+    return (0.08, 0.12, 0.18, 0.22)[min(misses - 1, 3)]
+
+
 class TurnClient:
     def __init__(self, session, output: str | Path | None = None):
         self.session = session
@@ -81,6 +122,10 @@ class TurnClient:
         while snapshot.get("ok") and remaining:
             if (
                 snapshot.get("pending")
+                or any(
+                    e.get("type") == "performance_pause"
+                    for e in snapshot.get("events", [])
+                )
                 or snapshot["game"]["outcome"]
                 or not snapshot["game"]["active"]
                 or snapshot["game"]["multiplayer"]

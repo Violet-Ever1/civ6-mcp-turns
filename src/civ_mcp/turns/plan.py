@@ -93,11 +93,17 @@ class Task(Command):
     start_turn: Turn | None = None
     deadline: Turn | None = None
     repeat_until: Turn | None = None
+    guard_x: Coord | None = None
+    guard_y: Coord | None = None
 
     @model_validator(mode="after")
     def schedule(self) -> Self:
         if self.replace:
             raise ValueError("queued work never replaces an active choice")
+        if (self.guard_x is None) != (self.guard_y is None) or (
+            self.guard_x is not None and self.action != "skip"
+        ):
+            raise ValueError("a guard must pin both coordinates on a skip task")
         if self.repeat_until is not None and self.action != "skip":
             raise ValueError("only an explicitly scheduled hold (skip) may repeat")
         if self.start_turn is not None and any(
@@ -219,7 +225,7 @@ def decide(state: State, tasks: list[Task]) -> tuple[list[Task], list[dict]]:
         waiting.add("research")
     if not research["civic"]:
         waiting.add("civic")
-    picked, seen, events = [], set(), []
+    picked, heads, events = [], {}, []
     for t in tasks:
         if (t.deadline is not None and state.turn > t.deadline) or (
             t.repeat_until is not None and state.turn > t.repeat_until
@@ -231,25 +237,44 @@ def decide(state: State, tasks: list[Task]) -> tuple[list[Task], list[dict]]:
             events.append(
                 {"type": "plan_invalid", "task": t.id, "reason": "missing_actor"}
             )
-        if t.actor in seen:
+        if t.actor in heads:
             continue
-        seen.add(t.actor)
+        heads[t.actor] = t
         if t.depends_on or (t.start_turn or 0) > state.turn:
             continue
+        if t.guard_x is not None and t.unit_id in units:
+            unit = units[t.unit_id]
+            if (unit["x"], unit["y"]) != (t.guard_x, t.guard_y):
+                events.append(
+                    {"type": "plan_invalid", "task": t.id, "reason": "guard_displaced"}
+                )
+                continue
         if t.actor in waiting:
             picked.append(t)
             waiting.remove(t.actor)
     # A dependency can unblock another actor within this turn. Do not act on
     # unrelated choices if an uncovered strategic decision is already known.
-    for actor in sorted(waiting):
-        if (
-            any(
-                t.actor == actor and t.depends_on and (t.start_turn or 0) <= state.turn
-                for t in tasks
-            )
-            and picked
-        ):
+    # queue_after requires every dependency to precede its dependent.
+    # Only a ready FIFO head can supply the next link in such a chain.
+    # A repeating order remains outstanding until its final turn. The next
+    # call rechecks actual completions (including partial movement).
+    selected = {t.id for t in picked}
+    completable = set()
+    covered = set()
+    for actor, head in heads.items():
+        if actor in waiting:
+            if (
+                not head.depends_on
+                or (head.start_turn or 0) > state.turn
+                or not completable.issuperset(head.depends_on)
+            ):
+                continue
+            covered.add(actor)
+        elif head.id not in selected:
             continue
+        if head.repeat_until is None or head.repeat_until == state.turn:
+            completable.add(head.id)
+    for actor in sorted(waiting - covered):
         kind = (
             "production_choice"
             if actor.startswith("city:")

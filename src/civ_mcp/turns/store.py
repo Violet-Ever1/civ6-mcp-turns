@@ -113,6 +113,22 @@ class Store:
                 )
             else:
                 state.scope = old["scope"]
+                if (
+                    old["session"] != session
+                    and old["turn"] == state.turn
+                    and old["fingerprint"] == state.fingerprint
+                    and self._one(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pace_turns'"
+                    )
+                ):
+                    # An exact reload changes the Lua session. Transfer only an
+                    # open clock in the same transaction as the campaign row.
+                    # Old snapshot handles remain invalid, including on restart.
+                    self.db.execute(
+                        "UPDATE pace_turns SET session=? WHERE scope=? AND turn=? "
+                        "AND session=? AND wall IS NULL",
+                        (session, state.scope, state.turn, old["session"]),
+                    )
                 prior = json.loads(old["summary"])
                 # Reading a snapshot (including the internal freshness check)
                 # must not acknowledge a loss, a hit, or a new encounter.

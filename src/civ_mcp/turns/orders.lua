@@ -55,49 +55,68 @@ local function produce(c)
 end
 
 local reserved = {}
+local function moveTileProblem(unit,idx)
+    if type(idx) ~= "number" or idx ~= math.floor(idx) then return "path_changed" end
+    local x,y = idx % width,math.floor(idx/width)
+    if not visible(x,y) then return "path_in_fog" end
+    local plot = Map.GetPlot(x,y)
+    local owner = plot:GetOwner()
+    if owner >= 0 and owner ~= me and (plot:IsCity() or dip:IsAtWarWith(owner)) then
+        return "unsafe_border"
+    end
+    local occupants = Map.GetUnitsAt(x,y)
+    local problem
+    if occupants then
+        for other in occupants:Units() do
+            if vis:IsUnitVisible(other) then
+                if other:GetOwner() ~= me then return "occupied" end
+                if GameInfo.Units[other:GetType()].FormationClass ==
+                    GameInfo.Units[unit:GetType()].FormationClass then problem = "stacking" end
+            end
+        end
+    end
+    return problem
+end
+
 local function moveParams(unit,c,params)
     if not visible(c.x,c.y) then return "not_visible" end
     local dest = Map.GetPlot(c.x,c.y):GetIndex()
     local current = Map.GetPlot(unit:GetX(),unit:GetY()):GetIndex()
     if current == dest then return "already_there" end
+    local blocked = moveTileProblem(unit,dest)
+    if blocked then return blocked end
     local path = UnitManager.GetMoveToPath(unit,dest)
     if not path or path[#path] ~= dest then return "no_path" end
+    local reachable = UnitManager.GetReachableMovement(unit)
+    if not reachable then return "reachability_unavailable" end
     local reach = {}
-    for _,idx in ipairs(UnitManager.GetReachableMovement(unit) or {}) do reach[idx]=true end
+    for _,idx in ipairs(reachable) do reach[idx]=true end
+    -- A friendly formation may be passable without being a legal stop.
+    -- Only advance along the requested route, never to an unrelated hex.
     local endpoint
+    local reason = c.scheduled and "no_reachable_progress" or "out_of_reach"
     for _,idx in ipairs(path) do
         if idx ~= current then
-            if not reach[idx] then break end
-            endpoint = idx
+            local risk = idx ~= dest and moveTileProblem(unit,idx)
+            if risk and risk ~= "stacking" then return risk end
+            if reach[idx] and (idx == dest or c.scheduled) then
+                if risk then reason = risk else endpoint = idx end
+            end
         end
     end
-    if not endpoint or (endpoint ~= dest and not c.scheduled) then return "out_of_reach" end
+    if not endpoint then return reason end
+    if reserved[endpoint] then return "conflicting_moves" end
     -- Re-query the exact destination that will be sent. Never rely on an
     -- unexamined queued path, never add ATTACK or step into fog.
     local actual = UnitManager.GetMoveToPath(unit,endpoint)
     if not actual or actual[#actual] ~= endpoint then return "path_changed" end
     for _,idx in ipairs(actual) do
-        local x,y = idx % width,math.floor(idx/width)
-        if not visible(x,y) then return "path_in_fog" end
         if idx ~= current then
-            local plot = Map.GetPlot(x,y)
-            local owner = plot:GetOwner()
-            if owner >= 0 and owner ~= me and (plot:IsCity() or dip:IsAtWarWith(owner)) then
-                return "unsafe_border"
-            end
-            local occupants = Map.GetUnitsAt(x,y)
-            if occupants then
-                for other in occupants:Units() do
-                    if vis:IsUnitVisible(other) then
-                        if other:GetOwner() ~= me then return "occupied" end
-                        if idx == endpoint and GameInfo.Units[other:GetType()].FormationClass ==
-                            GameInfo.Units[unit:GetType()].FormationClass then return "stacking" end
-                    end
-                end
-            end
+            local risk = moveTileProblem(unit,idx)
+            if risk and (risk ~= "stacking" or idx == endpoint) then return risk end
+            if not reach[idx] and not risk then return "route_unconfirmed" end
         end
     end
-    if reserved[endpoint] then return "conflicting_moves" end
     reserved[endpoint] = true
     c.toX, c.toY = endpoint % width,math.floor(endpoint/width)
     params[UnitOperationTypes.PARAM_X] = c.toX

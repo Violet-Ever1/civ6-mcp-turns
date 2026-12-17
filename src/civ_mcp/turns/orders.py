@@ -19,15 +19,22 @@ def end_code(state: State) -> str:
     # The UI keeps a small read-only closure until the next end request or
     # reload. Pass the *current* frame's emitter, never an old request token.
     install = (
-        "_CivMcpFast.poll = function(emit)\n" + guarded(state, script("poll")) + "end\n"
+        "_CivMcpFast.poll = function(emit, withOrigin)\n"
+        "if withOrigin then local forward = emit\n"
+        f'emit = function(line) forward("{state.turn}|" .. line) end end\n'
+        + guarded(state, script("poll"))
+        + "end\n"
     )
     return guarded(state, script("end").replace("-- @poll", install))
 
 
-def poll_code(state: State) -> str:
+def poll_code(state: State, *, resume: bool = False) -> str:
+    # The saved closure knows which turn the single acknowledged end belongs
+    # to, even if an intervening dialog already displays the next turn.
+    args = "emit,true" if resume else "emit"
     return (
         f"if _CivMcpFast and _CivMcpFast.session == {lua_str(state.session)} "
-        "and _CivMcpFast.poll then _CivMcpFast.poll(emit) "
+        f"and _CivMcpFast.poll then _CivMcpFast.poll({args}) "
         "else emit('stop|stale_game') end"
     )
 
@@ -40,6 +47,8 @@ def validate(state: State, wave: list[Command]) -> str | None:
             u = next((u for u in state.records["unit"] if u["id"] == c.unit_id), None)
             if not u or not u["ready"] or u["moves"] <= 0:
                 return f"{c.id}:unit_unavailable"
+            if c.action == "move" and (u["x"], u["y"]) == (c.x, c.y):
+                return f"{c.id}:already_there"
             if (
                 c.action in ("repair", "improve")
                 and c.x is not None
@@ -139,10 +148,16 @@ def verify(
     if not unit:
         return False
     if c.action == "move":
-        return (unit["x"], unit["y"]) == destinations[c.id] and (
-            unit["x"],
-            unit["y"],
-        ) != (old["x"], old["y"])
+        # A scheduled move may have a shorter endpoint than its final goal.
+        # Accept only an actual change to a tile visible at both checks.
+        target = destinations.get(c.id)
+        return (
+            target is not None
+            and target == (unit["x"], unit["y"])
+            and target != (old["x"], old["y"])
+            and before.at(*target) is not None
+            and after.at(*target) is not None
+        )
     expected = {
         "skip": "ACTIVITY_HOLD",
         "heal": "ACTIVITY_HEAL",

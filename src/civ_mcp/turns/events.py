@@ -30,6 +30,7 @@ _IMPORTANT = (
     "RELIGIOUS_VICTORY",
     "WONDER_FAILED",
     "SPY_ESCAPE",
+    "SPY_ENEMY_SABOTAGED_PRODUCTION",
 )
 
 
@@ -59,6 +60,7 @@ def critical(s: State) -> list[dict]:
             events.append({"type": "invalid_production", "city_id": city["id"]})
         if (
             city["damage"]
+            or (city.get("wall_damage", 0) > 0 and s.threats)
             or city["food_surplus"] < 0
             or city["pillaged"]
             or (

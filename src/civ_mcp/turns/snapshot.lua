@@ -24,6 +24,12 @@ for _,city in player:GetCities():Members() do
     for _,district in city:GetDistricts():Members() do
         if district:GetType() == GameInfo.Districts.DISTRICT_CITY_CENTER.Index then
             damage = district:GetDamage(DefenseTypes.DISTRICT_GARRISON)
+            if district.GetMaxDamage and district.GetDefenseStrength and DefenseTypes.DISTRICT_OUTER ~= nil then
+                local outer = DefenseTypes.DISTRICT_OUTER
+                row("defense",city:GetID(),district:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON),
+                    district:GetMaxDamage(outer),district:GetDamage(outer),
+                    math.floor(district:GetDefenseStrength()+0.5))
+            end
         elseif district:IsPillaged() then
             table.insert(damaged, GameInfo.Districts[district:GetType()].DistrictType)
         end

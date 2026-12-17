@@ -61,10 +61,16 @@ local function congress()
     if not Game.GetWorldCongress then return false end
     local wc = Game.GetWorldCongress()
     if not wc then return false end
-    if wc:IsInSession() then return true end
-    local status = wc:GetMeetingStatus()
-    return status and status.TurnsLeft and status.TurnsLeft <= 0
-        and #(wc:GetResolutions() or {}) > 0 or false
+    -- A zero countdown includes the player's ordinary turn before voting.
+    -- Stop for the actual session, an enabled voting stage or its UI blocker.
+    if wc:IsInSession() or showing("WorldCongressIntro") then return true end
+    if Game.GetCurrentTurnSegment and DB and DB.MakeHash then
+        local stage = Game.GetCurrentTurnSegment()
+        if stage == DB.MakeHash("TURNSEG_WORLDCONGRESS_1")
+            or stage == DB.MakeHash("TURNSEG_WORLDCONGRESS_2") then return true end
+    end
+    local block = EndTurnBlockingTypes and EndTurnBlockingTypes.ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION
+    return block ~= nil and NotificationManager.GetFirstEndTurnBlocking(me) == block or false
 end
 local function hasBlock()
     return NotificationManager.GetFirstEndTurnBlocking(me) ~= EndTurnBlockingTypes.NO_ENDTURN_BLOCKING

@@ -16,6 +16,7 @@ from .orders import end_code, order_code, poll_code, receipts, validate, verify
 from .plan import Command, Plan, complete_tasks, decide, queue_after, waves
 from .state import Cinematic, State, digest, pack_panels, read_state, script
 from .store import Store
+from .timeline import TurnTimeline
 from .wire import Channel, Timing
 
 log = logging.getLogger(__name__)
@@ -26,27 +27,32 @@ class Unconfirmed(Exception):
     """Some requests may already have taken effect. Do not replay them."""
 
 
-_MILITARY_NOTICES = frozenset(
+_REVIEWABLE_NOTICES = frozenset(
     {
         "NOTIFICATION_BARBARIANS_SIGHTED",
         "NOTIFICATION_CITY_UNDER_ATTACK",
         "NOTIFICATION_DECLARATION_OF_WAR",
         "NOTIFICATION_WAR_DECLARED",
+        "NOTIFICATION_SPY_ESCAPED_CAPTURE",
+        "NOTIFICATION_SPY_ENEMY_SABOTAGED_PRODUCTION",
     }
 )
 
 
 def reviewable(s: State) -> str | None:
     """Authorize exactly one deliberate manual end after a player reviewed risk."""
-    if not s.events or s.blockers:
+    if not s.events or s.blockers or not s.records["status"]["can_end"]:
         return None
     for event in s.events:
-        if event["type"] in {"war", "hostile_units", "barbarian_camp"}:
+        if event["type"] in {"war", "hostile_units", "barbarian_camp", "city_at_risk"}:
             continue
-        # The UI may retain a non-blocking military alert for a second turn
-        # after the observed threat is gone. Never dismiss it or match by
-        # substring. The complete current state still binds the one-turn token.
-        if event["type"] == "notification" and event.get("reason") in _MILITARY_NOTICES:
+        # Only exact, informational reports such as an enemy already escaping.
+        # A spy escape choice still blocks. The complete current state binds
+        # this one-turn token. Nothing here dismisses a notification.
+        if (
+            event["type"] == "notification"
+            and event.get("reason") in _REVIEWABLE_NOTICES
+        ):
             continue
         return None
     return digest(["review", s.snapshot_id, s.events])
@@ -58,13 +64,14 @@ class Turns:
         self.store = store
         self.state: State | None = None
         self.lock = asyncio.Lock()
+        self.timeline = TurnTimeline()
 
     async def call(self, tool: str, **kwargs) -> dict:
         """Public entry point. Lock the whole read/plan/verify interval."""
         started = time.perf_counter()
         trace = secrets.token_hex(12)
         timing = Timing()
-        async with self.lock:
+        async with self.lock, self.timeline.tool(timing):
             try:
                 async with self.conn.turn_channel(timing) as ch:
                     if tool == "get_turn_snapshot":
@@ -99,6 +106,12 @@ class Turns:
                     "turn": self.state.turn if self.state else None,
                     "recovery": "Read get_turn_snapshot. Reconcile pending orders before acknowledging a request id in a new plan.",
                 }
+                if isinstance(exc, Cinematic):
+                    result["events"] = [{"type": "cinematic"}]
+                    result["recovery"] = (
+                        "Map reads are suspended during a cinematic. Check the visible screen in game. "
+                        "Read a fresh snapshot only after it closes. Reconcile pending orders without replay."
+                    )
             info = {
                 "server_ms": round(1000 * (time.perf_counter() - started), 3),
                 **timing.report(),
@@ -111,6 +124,8 @@ class Turns:
             except sqlite3.Error:
                 log.warning("Turn sample not recorded", exc_info=True)
                 result["metrics_write_failed"] = True
+            if self.timeline.failed:
+                result["timeline_write_failed"] = True
             return {**result, "metrics": {"trace": trace, **info}}
 
     async def _read(self, ch: Channel) -> State:
@@ -126,6 +141,9 @@ class Turns:
     def _adopt(self, s: State) -> State:
         s.events = self.store.observe(s) + critical(s)
         self.state = s
+        self.timeline.observe(s, self.store)
+        if self.timeline.pause:
+            s.events.append(self.timeline.pause)
         return s
 
     def describe(
@@ -185,6 +203,15 @@ class Turns:
                 "needs_replan": True,
                 "snapshot": self.describe(s),
             }
+        if self.timeline.pause:
+            return {
+                "ok": False,
+                "error": "performance_pause",
+                "needs_replan": True,
+                "turn": s.turn,
+                "events": [self.timeline.pause],
+                "snapshot": self.describe(s),
+            }
         if s.game["multiplayer"] or s.game["outcome"] or not s.game["active"]:
             raise ValueError("single-player active turn required")
         return None
@@ -206,7 +233,18 @@ class Turns:
         sent = receipts(wave, await ch.request(code))
         if isinstance(sent, str):
             return s, sent
-        deadline = time.perf_counter() + 2.0
+        # A damaged build can leave a nonempty queue without a current item.
+        # Replacing that slot can show the old item while animations finish.
+        # Extend readback only for that transition. Never repeat the operation.
+        interrupted = {
+            c["id"] for c in s.records["city"] if c["queue"] and not c["building"]
+        }
+        replacing = any(
+            c.action == "production" and c.replace and c.city_id in interrupted
+            for c in wave
+        )
+        deadline = time.perf_counter() + (4.0 if replacing else 2.0)
+        delay = 0.04
         previous = s
         while True:
             after = await read_state(ch, previous)
@@ -219,8 +257,10 @@ class Turns:
             checks = [verify(c, s, after, sent) for c in wave]
             if all(checks) or time.perf_counter() >= deadline:
                 break
+            unchanged = previous.fingerprint == after.fingerprint
             previous = after
-            await asyncio.sleep(0.04)
+            await asyncio.sleep(delay)
+            delay = min(0.20, delay * 1.6) if unchanged else 0.04
         for c, ok in zip(wave, checks, strict=True):
             results.append(
                 {
@@ -260,10 +300,28 @@ class Turns:
                 after.consumed.add(c.unit_id)
         return self._adopt(after), None
 
-    async def execute(self, ch: Channel, snapshot_id: str, plan: Plan) -> dict:
+    def _attach_verified(self, result: dict, s: State) -> None:
+        # The journal already contains the compact, committed receipt.
+        # Delivery of a convenience panel must never turn it into a failure.
+        try:
+            snapshot = self.describe(s)
+            result.update(snapshot={"ok": True, **snapshot}, state_hash=s.fingerprint)
+        except (sqlite3.Error, ValueError, TypeError, KeyError):
+            log.warning("Manual refresh required for the verified snapshot")
+            result["snapshot_unavailable"] = True
+
+    async def execute(
+        self, ch: Channel, snapshot_id: str, plan: Plan, decision_snapshot: bool = False
+    ) -> dict:
         s = await self._read(ch)
         key = plan.plan_id
-        signature = digest(["plan", snapshot_id, plan.model_dump()])
+        # Preserve the original request signature when no guard was specified.
+        payload = plan.model_dump()
+        for task in payload["tasks"]:
+            if task.get("guard_x") is None:
+                task.pop("guard_x", None)
+                task.pop("guard_y", None)
+        signature = digest(["plan", snapshot_id, payload])
         if cached := self._start(s, snapshot_id, key, signature):
             return cached
         queue = queue_after(plan, self.store.tasks(s.scope), s.turn)
@@ -300,6 +358,8 @@ class Turns:
         else:
             result["queued"] = [t.id for t in queue]
             self.store.finish(s, key, result, queue, plan)
+            if decision_snapshot:
+                self._attach_verified(result, s)
         return result
 
     async def _settle(
@@ -308,16 +368,66 @@ class Turns:
         self.store.mark(s, request, [{"action": "end_turn", "from": s.turn}], results)
         started = time.perf_counter()
         ch.timing.settlement_attempts += 1
+        self.timeline.start_settlement()
+        interrupted = True
         try:
             async with asyncio.timeout(timeout_s):
                 after, events = await self._wait_for_turn(ch, s)
+                interrupted = bool(events)
         except TimeoutError as exc:
             raise Unconfirmed("settlement timed out") from exc
         finally:
             ch.timing.settlement_ms += 1000 * (time.perf_counter() - started)
+            self.timeline.finish_settlement(interrupted)
+        self.timeline.observe(after, self.store, settled=not interrupted)
         if not events:
             ch.timing.settled += 1
+        if self.timeline.pause and self.timeline.pause not in events:
+            events = [*events, self.timeline.pause]
         return after, events
+
+    async def resume_interrupted(self, ch: Channel, snapshot_id: str):
+        """Continue waiting after a resolved dialog under the same channel lock.
+
+        The only possible click is Close on a verified information screen
+        with the same UI guard used in ordinary settlement.
+        Callers must examine the new snapshot before issuing any further orders.
+        """
+        s = self.state
+        if (
+            not self.lock.locked()
+            or s is None
+            or s.snapshot_id != snapshot_id
+            or self.timeline.pause
+            or s.game["active"]
+            or s.game["outcome"]
+            or s.game["multiplayer"]
+            or not s.records["status"]["sent"]
+            or s.records["status"]["diplomacy"]
+            or s.records["status"]["congress"]
+            or self.store.pending(s.scope)
+        ):
+            raise ValueError("cannot resume this interturn")
+        started = time.perf_counter()
+        ch.timing.settlement_attempts += 1
+        self.timeline.start_settlement()
+        try:
+            async with asyncio.timeout(45):
+                after, events = await self._poll_turn(ch, s, resume=True)
+        finally:
+            ch.timing.settlement_ms += 1000 * (time.perf_counter() - started)
+            self.timeline.finish_settlement(True)
+        self.timeline.observe(after, self.store, settled=not events)
+        if not events:
+            ch.timing.settled += 1
+        # _poll_turn adopts the state inside the settlement span. The
+        # boundary can create a new hold only after that span has closed.
+        if self.timeline.pause and self.timeline.pause not in after.events:
+            after.events.append(self.timeline.pause)
+        snapshot = self.describe(after)
+        snapshot["events"].extend(e for e in events if e not in snapshot["events"])
+        snapshot["needs_replan"] = bool(snapshot["events"] or snapshot["pending"])
+        return {**snapshot, "ok": True}
 
     async def _wait_for_turn(self, ch: Channel, s: State) -> tuple[State, list[dict]]:
         response = await ch.request(end_code(s))
@@ -325,31 +435,69 @@ class Turns:
             return s, [{"type": "turn_blocked", "reason": response[0].split("|")[1]}]
         if response != [f"end|{s.turn}"]:
             raise Unconfirmed("missing end-turn acknowledgement")
+        return await self._poll_turn(ch, s)
+
+    async def _poll_turn(
+        self, ch: Channel, s: State, *, resume: bool = False
+    ) -> tuple[State, list[dict]]:
+        """Observe an acknowledged end. Never submit the turn again."""
         delay = 0.08
-        poll = poll_code(s)
+        poll = poll_code(s, resume=resume)
+        origin = None if resume else s.turn
         reports = 0
+        waiting = None
+        idle = 0.0
         while True:
             await asyncio.sleep(delay)
-            delay = min(0.23, delay * 1.5)
             reply = await ch.request(poll)
             if len(reply) != 1:
                 raise Unconfirmed("invalid settlement response")
-            status, _, value = reply[0].partition("|")
+            line = reply[0]
+            if resume:
+                # Only the end closure installed in this same session may
+                # identify the original turn. Never guess from "active".
+                stamp, _, line = line.partition("|")
+                if stamp not in {str(s.turn), str(s.turn - 1)} or (
+                    origin is not None and stamp != str(origin)
+                ):
+                    raise Unconfirmed("missing or changed settlement origin")
+                origin = int(stamp)
+            status, _, value = line.partition("|")
+            if status != "stop" and value not in {str(s.turn), str(origin + 1)}:
+                raise Unconfirmed("unexpected settlement response")
             if status == "wait":
+                # Preserve the normal polling cadence. Back off only after
+                # twelve seconds of identical waits, reset on UI progress.
+                idle = idle + delay if waiting == value else delay
+                waiting = value
+                delay = min(0.5 if idle >= 12 else 0.23, delay * 1.5)
                 continue
-            if status == "report" and value in {str(s.turn), str(s.turn + 1)}:
+            if status in {"report", "wonder", "natural", "project"}:
+                self.timeline.interruption("disaster" if status == "report" else status)
                 reports += 1
-                if reports > 8:
-                    raise Unconfirmed("Repeated disaster reports")
+                # Launching a satellite can discover many natural wonders at once.
+                if reports > 16:
+                    raise Unconfirmed("Repeated information screens")
                 button = (
-                    f"local expectedTurn={s.turn} local expectedPlayer={s.game['player']}\n"
+                    f"local expectedTurn={origin} local expectedPlayer={s.game['player']}\n"
                     + script("report")
                 )
-                closed = await ch.request(button, report=True)
+                closed = await ch.request(
+                    button, report=True if status == "report" else status
+                )
                 if closed == ["closed"]:
-                    ch.timing.reports += 1
+                    if status == "wonder":
+                        ch.timing.wonders += 1
+                    elif status == "natural":
+                        ch.timing.natural_wonders += 1
+                    elif status == "project":
+                        ch.timing.projects += 1
+                    else:
+                        ch.timing.reports += 1
                 elif closed != ["gone"]:
-                    raise Unconfirmed("Review the disaster report in game")
+                    raise Unconfirmed("Review the information screen in game")
+                # Check promptly for queued reports or the stable turn.
+                waiting, idle, delay = None, 0.0, 0.08
                 continue
             if status == "stop":
                 if value not in (
@@ -362,17 +510,18 @@ class Turns:
                     "eliminated",
                 ):
                     raise Unconfirmed(value)
+                self.timeline.interruption(value)
                 interrupted = await read_state(ch, s)
                 if (
                     interrupted.game_key != s.game_key
                     or interrupted.session != s.session
-                    or interrupted.turn not in (s.turn, s.turn + 1)
+                    or interrupted.turn not in (s.turn, origin + 1)
                 ):
                     raise Unconfirmed("campaign changed during settlement")
                 return self._adopt(interrupted), [
                     {"type": value, "during_settlement": True}
                 ]
-            if status != "active" or value != str(s.turn + 1):
+            if status != "active" or value != str(origin + 1):
                 raise Unconfirmed("unexpected settlement response")
             break
         # Never commit a partial refresh to SQLite. On a live game the UI
@@ -381,7 +530,7 @@ class Turns:
         while True:
             after = await read_state(ch, previous)
             if (
-                after.turn != s.turn + 1
+                after.turn != origin + 1
                 or after.game_key != s.game_key
                 or after.session != s.session
             ):
@@ -430,6 +579,7 @@ class Turns:
                 )
         self.store.begin(s, request_id, signature)
         start = s.turn
+        confirmed_before = ch.timing.settled
         results = []
         events = []
         while True:
@@ -453,15 +603,33 @@ class Turns:
                     events = [{"type": "plan_invalid", "reason": error}]
                     break
                 done = set()
+                partial_moves = []
                 for t in picked:
                     if t.action == "move":
                         u = next(u for u in s.records["unit"] if u["id"] == t.unit_id)
                         if (u["x"], u["y"]) != (t.x, t.y):
+                            if u["ready"] and u["moves"] > 0:
+                                partial_moves.append(
+                                    {
+                                        "type": "movement_review",
+                                        "task": t.id,
+                                        "unit_id": t.unit_id,
+                                        "at": [u["x"], u["y"]],
+                                        "target": [t.x, t.y],
+                                        "moves": u["moves"],
+                                    }
+                                )
                             continue
                     if t.repeat_until is None or t.repeat_until <= s.turn:
                         done.add(t.id)
                 queue = complete_tasks(queue, done)
                 self.store.checkpoint(s, request_id, queue, results)
+                if partial_moves:
+                    # A verified waypoint may leave too few moves for the
+                    # next tile. Retain the goal and never force a hold.
+                    _, choices = decide(s, queue)
+                    events = s.events + choices + partial_moves
+                    break
                 continue
             if s.blockers or not s.records["status"]["can_end"]:
                 events = [{"type": "turn_blocked", "reasons": s.blockers}]
@@ -476,7 +644,9 @@ class Turns:
                 e["type"] in ("plan_invalid", "turn_blocked") for e in events
             ),
             "from_turn": start,
-            "advanced": s.turn - start,
+            # A popup can display T+1 while the end of T is still pending.
+            # Count stable confirmations, not the displayed turn difference.
+            "advanced": ch.timing.settled - confirmed_before,
             "results": results,
             "events": events,
             "state_hash": s.fingerprint,
@@ -493,4 +663,6 @@ class Turns:
         elif events:
             result["snapshot"] = {**s.render(), "memory": self.store.memory(s.scope)}
         self.store.finish(s, request_id, result)
+        if decision_snapshot and not events:
+            self._attach_verified(result, s)
         return result
