@@ -2,9 +2,11 @@
 
 面向《文明 VI》单人存档的非官方 MCP 服务器。把可见局面汇总成一次快照，将有依赖的指令编成计划，把例行任务交给本地执行。遇到重要事件、阻塞或无法核实的指令时暂停，让规划者复核。
 
-**[快速部署](#windows-快速部署) · [工具和恢复流程](docs/fast-turns.md) · [本地监控](docs/MONITOR.md) · [实测报告](PERFORMANCE.md)**
+**[快速部署](#windows-快速部署) · [工具和恢复流程](docs/fast-turns.md) · [本地策略](docs/STRATEGY.md) · [本地监控](docs/MONITOR.md) · [回合耗时预测](docs/FORECAST.md) · [延迟暂停](docs/PACING.md) · [同档实测](PERFORMANCE.md) · [长局复盘与故障处理](docs/CAMPAIGN-REVIEW.md)**
 
 在同一测试存档中，预给计划的单回合耗时中位数从 **7.18 秒降到 3.95 秒**。另一组实验同时优化通信并对修复任务精简模型输入，含一次受限的本地模型决策时从 **54.18 秒降到 16.51 秒**。两组都计入稳定结算。结果只反映这台电脑、这份存档和已核验的操作，尚未验证整局胜率或开放式规划速度。
+
+在后续单人长局里，220 个完成回合的耗时中位数为 **28.65 秒**，单独扣除停机维护后为 **27.17 秒**。其中包含战争、外交与人工决策。轻量模型只在旁路监测，对重要事件的判断仍以游戏状态和明确的规则为准。详见[复盘中的问题、解决办法与验证范围](docs/CAMPAIGN-REVIEW.md)。
 
 ## Windows 快速部署
 
@@ -53,7 +55,33 @@ Set-Location -LiteralPath .\civ6-mcp-turns
 | `advance_until_event` | 执行已安排的任务并推进有限回合，遇到重要事件、计划失效或异常时暂停。 |
 | `get_turn_metrics` | 查询服务器计时。可用 `TurnClient` 在客户端按追踪标识补充模型和 MCP 时长。 |
 
+Python 客户端可按需调用[策略编译器](docs/STRATEGY.md)，把预设的生产、研究和守备安排编成回合计划。默认不会替你选定策略。提交和验证计划仍走上面的四个 MCP 工具。
+
 若有未确认的请求，先按[恢复说明](docs/fast-turns.md)核对游戏，避免重复提交。需要规划时，用计划返回的新快照标识推进。默认本地数据库为 `~/.civ6-mcp/turns.sqlite3`，可通过 `CIV_MCP_TURN_DB` 指定其他位置。常规调度无需模型。可选的[本地监测器](docs/MONITOR.md)能独立检查异常，也支持用本机轻量模型异步复核。模型只接收数值和布尔指标，不能操作游戏。
+
+## 对比每回合的预计和实际耗时
+
+单人对局的回合时间记录**默认关闭**。如需实时对比，请在 MCP 服务的环境变量中指定私有文件，保留其余设置并重新加载服务。使用 TOML 时，将下行加入已有的 `[mcp_servers.civ6.env]`。
+
+```toml
+CIV_MCP_TURN_TRACE = '..\private\timeline.jsonl'
+```
+
+使用 JSON 时，在 `mcpServers.civ6.env` 中加入 `"CIV_MCP_TURN_TRACE": "..\\private\\timeline.jsonl"`。相对路径以服务进程的工作目录为准。如果客户端的启动位置不固定，建议改用仓库外可写的绝对路径。请将记录保留在本机。
+
+按[预测与实测指南](docs/FORECAST.md)准备本机轻量模型服务，默认端口为 `18087`。在首个待测回合开始前，从项目根目录运行以下命令，确保 `--input` 指向服务写入的同一文件。
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\forecast_turns.py --follow --input ..\private\timeline.jsonl --output ..\private\forecast.jsonl
+```
+
+在单独的 `forecast.jsonl` 中查看预计耗时、实际耗时和偏差。只需统计基线时，在命令末尾加 `--stats-only` 即可跳过模型调用。按 Ctrl+C 退出预测程序。移除环境变量并重启 MCP 服务即可停止记录。
+
+## 严重延迟时暂停自动推进
+
+[延迟暂停](docs/PACING.md)默认关闭。需要启用时，保留上面的 `CIV_MCP_TURN_TRACE` 路径，在同一组服务环境变量中再加一项并重新加载服务。TOML 使用 `CIV_MCP_DELAY_LIMIT = "3"`，JSON 使用 `"CIV_MCP_DELAY_LIMIT": "3"`。
+
+这样每累计 3 次严重回合延迟，自动推进就会在下一个安全边界暂停，等待人工检查原因、优化并验证后再继续。准备存档离开时，可按[暂停计时说明](docs/PACING.md#saving-and-leaving)另记离线时段。请将个人策略、追踪记录和验证数据保留在仓库外。
 
 ## 测试和校验
 
