@@ -522,6 +522,119 @@ def test_review_is_tied_to_one_finished_turn_and_cannot_clear_blockers(sim):
     assert game.ends == 1
 
 
+@pytest.mark.parametrize(
+    "risk",
+    [
+        {"damage": 7},
+        {"pillaged": "DISTRICT_CAMPUS"},
+        {"food_surplus": -1},
+        {"loyalty": 39, "loyalty_delta": -2},
+    ],
+)
+def test_city_risk_stops_automatic_play_and_requires_review_each_turn(sim, risk):
+    game, api = sim
+    game.s.records["city"][0].update(risk)
+    game.s.records["unit"][0]["ready"] = False
+    snap = run(api.call("get_turn_snapshot"))
+    event = {"type": "city_at_risk", "city_id": 65536}
+    assert snap["events"] == [event] and snap["needs_replan"]
+    token = snap["review_token"]
+    assert token and advance(api, snap)["advanced"] == 0 and not game.ends
+
+    def confirm(snapshot, key, limit=1):
+        return run(
+            api.call(
+                "advance_until_event",
+                snapshot_id=snapshot["snapshot_id"],
+                request_id=key,
+                max_turns=limit,
+                reviewed_risk=token,
+            )
+        )
+
+    assert not confirm(snap, "too-many", 2)["ok"] and not game.ends
+    result = confirm(snap, "city-review")
+    assert result["ok"] and result["advanced"] == 1 and result["needs_replan"]
+    assert event in result["events"] and confirm(snap, "city-review")["replayed"]
+    game.s.records["unit"][0]["ready"] = False
+    fresh = run(api.call("get_turn_snapshot"))
+    assert fresh["review_token"] and fresh["review_token"] != token
+    assert not confirm(fresh, "old-review")["ok"]
+    assert advance(api, fresh, "auto-again")["advanced"] == 0
+    assert game.ends == 1 and not game.commands
+
+
+def test_city_damage_change_invalidates_review_with_same_events(sim):
+    game, api = sim
+    game.s.records["city"][0]["damage"] = 7
+    game.s.records["unit"][0]["ready"] = False
+    game.s.records["notice"].append(
+        {
+            "type": "NOTIFICATION_CITY_UNDER_ATTACK",
+            "blocking": "",
+            "turn": 10,
+            "message": "attack",
+        }
+    )
+    before = run(api.call("get_turn_snapshot"))
+    game.s.records["city"][0]["damage"] = 12
+    after = run(api.call("get_turn_snapshot"))
+    assert before["events"] == after["events"] and len(after["events"]) == 2
+    assert before["review_token"] and after["review_token"] != before["review_token"]
+    refused = run(
+        api.call(
+            "advance_until_event",
+            snapshot_id=after["snapshot_id"],
+            request_id="damage-changed",
+            max_turns=1,
+            reviewed_risk=before["review_token"],
+        )
+    )
+    assert not refused["ok"] and not game.ends and not game.commands
+
+
+@pytest.mark.parametrize(
+    "unresolved", ["order", "queued", "production", "blocker", "cannot_end", "unknown"]
+)
+def test_city_review_never_bypasses_orders_or_other_decisions(
+    sim, monkeypatch, unresolved
+):
+    game, api = sim
+    records = game.s.records
+    records["city"][0]["damage"] = 7
+    records["unit"][0]["ready"] = unresolved in {"order", "queued"}
+    if unresolved == "queued":
+        plan = Plan(
+            plan_id="schedule", tasks=[Task(id="hold", action="skip", unit_id=65537)]
+        )
+        assert execute(api, plan, run(api.call("get_turn_snapshot")))["ok"]
+    elif unresolved == "production":
+        records["city"][0].update(building="", queue=0)
+    elif unresolved == "blocker":
+        records["status"]["first"] = "ENDTURN_BLOCKING_GOVERNOR_APPOINTMENT"
+    elif unresolved == "cannot_end":
+        records["status"]["can_end"] = False
+    elif unresolved == "unknown":
+        monkeypatch.setattr(
+            engine, "critical", lambda s: [*critical(s), {"type": "city_at_risk_other"}]
+        )
+    snap = run(api.call("get_turn_snapshot"))
+    assert snap["needs_replan"] and snap["review_token"] is None
+    # Even a client computing the digest itself cannot bypass live checks.
+    forged = digest(["review", snap["snapshot_id"], api.state.events])
+    refused = run(
+        api.call(
+            "advance_until_event",
+            snapshot_id=snap["snapshot_id"],
+            request_id="unfinished",
+            max_turns=1,
+            reviewed_risk=forged,
+        )
+    )
+    assert not refused["ok"] and advance(api, snap)["advanced"] == 0
+    assert not game.ends and not game.commands
+
+
 @pytest.mark.parametrize("also_hostile", [False, True])
 def test_review_of_visible_sighting_never_dismisses_or_auto_advances(sim, also_hostile):
     game, api = sim
@@ -768,3 +881,292 @@ def test_full_map_planner_always_gets_a_fresh_read_on_events(sim):
         "get_turn_snapshot",
     ]
     assert result["turn"] == 11 and len(result["map"]["tiles"]) == 2
+
+
+def test_checked_city_center_defense_counters():
+    old = state()
+    assert "wall_damage" not in old.render()["cities"][0]
+    intact = parse(BASE + ["defense|65536|200|100|0|43"], "abc")
+    s = parse(BASE + ["defense|65536|200|100|21|43"], "abc")
+    assert s.fingerprint != intact.fingerprint
+    assert not critical(s)
+    c = unpack_panels(pack_panels(s.render()))["cities"][0]
+    assert (c["max_hp"], c["wall_max_hp"], c["wall_damage"], c["defense"]) == (
+        200,
+        100,
+        21,
+        43,
+    )
+    s.records["contact"] = [{"combat": 1, "ranged": 0, "bombard": 0, "hostile": True}]
+    assert {"type": "city_at_risk", "city_id": 65536} in critical(s)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "defense|123|200|0|0|10",
+        "defense|65536|0|0|0|4",
+        "defense|65536|100|0|1|24",
+        "defense|65536|200|100|-1|60",
+        "defense|65536|200|-1|0|60",
+        "defense|65536|200|0|0|-1",
+    ],
+)
+def test_inconsistent_city_defenses_rejected(record):
+    with pytest.raises(ValueError):
+        parse(BASE + [record], "abc")
+
+
+def test_duplicate_or_partial_defense_panels_fail_closed():
+    d = "defense|65536|200|100|5|43"
+    for extra in [d, BASE[2].replace("65536", "65537")]:
+        with pytest.raises(ValueError):
+            parse(BASE + [d, extra], "abc")
+
+
+def test_escaped_enemy_report_requires_one_explicit_review():
+    s = state()
+    s.snapshot_id = "live"
+    s.records["notice"] = [
+        {
+            "type": "NOTIFICATION_SPY_ESCAPED_CAPTURE",
+            "blocking": "",
+            "turn": 10,
+            "message": "enemy escaped",
+        }
+    ]
+    s.events = critical(s)
+    assert s.events == [
+        {"type": "notification", "reason": "NOTIFICATION_SPY_ESCAPED_CAPTURE"}
+    ]
+    assert engine.reviewable(s)
+    s.records["status"]["first"] = "ENDTURN_BLOCKING_SPY_ESCAPE"
+    assert not engine.reviewable(s)
+    s.records["status"]["first"] = ""
+    for other in ("NOTIFICATION_SPY_ESCAPE", "NOTIFICATION_SPY_ESCAPED_CAPTURE_NEW"):
+        s.events[0]["reason"] = other
+        assert not engine.reviewable(s)
+
+
+@pytest.mark.parametrize(
+    ("queue", "publish", "success"),
+    [(1, 2.6, True), (1, None, False), (0, 2.6, False), (1, 0.0, True)],
+)
+def test_readback_uses_bounded_backoff_without_another_write(
+    sim, monkeypatch, queue, publish, success
+):
+    game, api = sim
+    now = 0.0
+    delays = []
+    city = game.s.records["city"][0]
+    city.update(queue=queue, building="")
+    original = run(api.call("get_turn_snapshot"))
+
+    async def submit(code):
+        assert 'action="production"' in code
+        game.commands.append(code)
+        return ["sent|start||"]
+
+    game.request = submit
+
+    async def tick(seconds):
+        nonlocal now
+        delays.append(seconds)
+        now += seconds
+        if publish is not None and now >= publish:
+            city.update(queue=1, building="BUILDING_LIBRARY")
+
+    async def view(ch, previous=None):
+        if game.commands and publish == 0.0:
+            city.update(queue=1, building="BUILDING_LIBRARY")
+        return await game.read(ch, previous)
+
+    monkeypatch.setattr(engine, "asyncio", SimpleNamespace(sleep=tick))
+    monkeypatch.setattr(engine, "time", SimpleNamespace(perf_counter=lambda: now))
+    monkeypatch.setattr(engine, "read_state", view)
+    plan = Plan(
+        plan_id="replacement",
+        commands=[
+            Command(
+                id="start",
+                action="production",
+                city_id=65536,
+                replace=True,
+                item="BUILDING_LIBRARY",
+            )
+        ],
+    )
+    report = execute(api, plan, original)
+    assert report["ok"] is success
+    assert len(game.commands) == 1
+    if publish == 0.0:
+        assert not delays
+    else:
+        assert delays[:2] == pytest.approx([0.04, 0.064])
+        assert max(delays) <= 0.2
+        assert len(delays) < 26
+    if not success:
+        assert report["pending"]["request_id"] == "replacement"
+        assert (4.0 if queue else 2.0) <= now <= (4.21 if queue else 2.21)
+
+
+def test_sabotage_pauses_even_when_spy_is_gone():
+    s = state()
+    s.snapshot_id = "live"
+    notice = {
+        "turn": 9,
+        "type": "NOTIFICATION_SPY_ENEMY_SABOTAGED_PRODUCTION",
+        "blocking": "",
+        "message": "report",
+    }
+    s.records["notice"] = [notice]
+    s.events = critical(s)
+    assert s.events == [{"type": "notification", "reason": notice["type"]}]
+    assert engine.reviewable(s)
+    s.records["status"]["first"] = "ENDTURN_BLOCKING_PRODUCTION"
+    assert not engine.reviewable(s)
+    s.records["status"]["first"] = ""
+    notice["turn"] = 8
+    assert not critical(s)
+
+
+@pytest.mark.parametrize(
+    "cause", ["busy_parent", "repeating", "future", "fifo", "mixed"]
+)
+def test_uncovered_choice_stops_before_unrelated_unit_order(sim, cause):
+    game, api = sim
+    game.s.records["city"][0].update(queue=0, building="")
+    start = run(api.call("get_turn_snapshot"))
+    later = Task(id="later", action="research", item="TECH_WRITING")
+    hold = Task(
+        id="hold",
+        action="skip",
+        unit_id=65537,
+        repeat_until=11 if cause == "repeating" else None,
+    )
+    needs = {"busy_parent": ["later"], "mixed": ["later", "hold"]}.get(cause, ["hold"])
+    library = Task(
+        id="lib",
+        action="production",
+        city_id=65536,
+        item="BUILDING_LIBRARY",
+        depends_on=needs,
+        start_turn=11 if cause == "future" else 10,
+    )
+    queue = [later, hold]
+    if cause == "fifo":
+        queue.append(
+            Task(
+                id="first",
+                action="production",
+                city_id=65536,
+                item="BUILDING_GRANARY",
+                start_turn=12,
+            )
+        )
+    queue.append(library)
+    response = execute(api, Plan(plan_id="q", tasks=queue), start)
+    assert response["ok"] and response["needs_replan"]
+    assert response["events"] == [{"type": "production_choice", "actor": "city:65536"}]
+    result = advance(api, response)
+    assert result["events"] == response["events"] and not result["advanced"]
+    assert not game.commands and not game.ends
+
+
+def test_ready_fifo_chain_defers_only_covered_choices():
+    s = state()
+    s.records["city"][0].update(queue=0, building="")
+    s.records["research"]["tech"] = ""
+    a = Task(id="hold", action="skip", unit_id=65537, repeat_until=s.turn)
+    b = Task(id="choose", action="research", item="TECH_WRITING", depends_on=[a.id])
+    c = Task(
+        id="build",
+        action="production",
+        city_id=65536,
+        item="BUILDING_LIBRARY",
+        depends_on=[a.id, b.id],
+    )
+    assert decide(s, [a, b, c]) == ([a], [])
+    s.records["unit"][0]["ready"] = False
+    queue = complete_tasks([a, b, c], {a.id})
+    assert decide(s, queue) == ([queue[0]], [])
+    s.records["research"]["tech"] = "TECH_WRITING"
+    final = complete_tasks(queue, {b.id})
+    assert decide(s, final) == (final, [])
+
+
+def test_only_exact_read_only_dialog_misses_allow_backoff():
+    from civ_mcp.turns.client import dialog_retry_delay
+
+    miss = {"ok": True, "read": True, "sent": False, "rows": ["dialog|none"]}
+    assert [dialog_retry_delay(miss, i) for i in range(1, 8)] == [
+        0.08,
+        0.12,
+        0.18,
+        0.22,
+        0.22,
+        0.22,
+        0.22,
+    ]
+    assert [dialog_retry_delay(miss, i) for i in (55, 56, 57, 64)] == [
+        0.22,
+        0.34,
+        0.5,
+        0.5,
+    ]
+    for i in (0, -1, True, 1.0, 65):
+        assert dialog_retry_delay(miss, i) is None
+    for bad in (
+        {"sent": True},
+        {"read": False},
+        {"pending": {"request_id": "pending"}},
+        {"replayed": True},
+        {"events": [{"type": "war"}]},
+        {"error": "other"},
+        {"ok": False},
+        {"rows": []},
+        {"rows": ["dialog|none", "button|OK"]},
+        {"rows": ["reject|diplomacy|conversation_not_visible"]},
+    ):
+        assert dialog_retry_delay({**miss, **bad}, 4) is None
+    for kind in ("diplomacy", "queued_dialog"):
+        for why in ("conversation_not_visible", "no_known_session"):
+            error = f"reject|{kind}|{why}"
+            rejected = {**miss, "ok": False, "error": error, "rows": [error]}
+            assert dialog_retry_delay(rejected, 32) == 0.22
+            assert dialog_retry_delay({**rejected, "error": "unknown"}, 1) is None
+            assert dialog_retry_delay({**rejected, "read": False}, 1) is None
+
+
+def test_cinematic_snapshot_returns_specific_advice_without_retrying(sim, monkeypatch):
+    game, api = sim
+    read = []
+
+    async def unavailable(ch, previous=None):
+        read.append(True)
+        raise engine.Cinematic("map unavailable")
+
+    monkeypatch.setattr(engine, "read_state", unavailable)
+    result = run(api.call("get_turn_snapshot"))
+    assert not result["ok"] and result["events"] == [{"type": "cinematic"}]
+    assert "only after" in result["recovery"] and len(read) == 1
+    assert not game.ends and not game.commands
+
+
+@pytest.mark.parametrize("wait_s", [0.01, 0.5, 5.7, 11, 12])
+def test_short_dialog_waits_keep_a_bounded_response_time(wait_s):
+    from civ_mcp.turns.client import dialog_retry_delay
+
+    empty = {"ok": True, "read": True, "sent": False, "rows": ["dialog|none"]}
+    elapsed = 0.0
+    calls = 0
+    while elapsed < wait_s:
+        calls += 1
+        delay = dialog_retry_delay(empty, calls)
+        assert delay is not None
+        elapsed += 0.052 + delay
+    assert elapsed - wait_s <= 0.273
+    assert dialog_retry_delay(None, 1) is None
+    if wait_s >= 5:
+        # The old double-read loop made two calls every ~315 ms.
+        assert calls < 2 * int(wait_s / 0.315)

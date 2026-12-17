@@ -307,3 +307,28 @@ def test_only_telemetry_evidence_reaches_small_model():
     item.update(focus="server", profile="model", advice="other")
     assert mon._request(item) == data
     assert "response_format" not in data and data["grammar"].startswith("root ::=")
+
+
+def test_local_requests_disable_persistent_sockets_and_proxies(monkeypatch):
+    def inspect(**kw):
+        return kw
+
+    monkeypatch.setattr(mon.httpx, "AsyncClient", inspect)
+    options = mon.local_client(2)
+    assert options["headers"]["Connection"] == "close"
+    assert options["limits"].max_keepalive_connections == 0
+    assert options["limits"].max_connections == 1
+    assert not options["trust_env"] and not options["follow_redirects"]
+
+
+def test_connection_reset_is_reported_without_private_error_text():
+    async def run():
+        def reset(request):
+            raise httpx.ReadError("private diagnostic")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reset)) as client:
+            return await mon.review(client, 18087, mon.Rules().inspect(observed()), 1)
+
+    result = asyncio.run(run())
+    assert result["status"] == "unavailable" and result["error_type"] == "ReadError"
+    assert "private diagnostic" not in json.dumps(result)
